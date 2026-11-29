@@ -2,7 +2,6 @@ import {accountMenuHTML, changePasswordModalHTML} from '../account-menu.js'
 import {quickPrice,quickPrices} from '../catalog/prices.js'
 import {iconHTML,itemCategory,brandIcon} from '../catalog/icons.js'
 import {intakeBrands} from '../catalog/data.js'
-import {withPrintAttribution} from '../print/presentation.js'
 import {renderOperationalScreen} from '../ui-render.js'
 import {ownDialog} from '../ui-dialog.js'
 import {posPageControls} from '../features/pos/pagination.js'
@@ -55,7 +54,6 @@ import { dlog, dstack, callerInfo } from '../debuglog.js'
 import {captureAuthority,onPrivateReset} from '../ui-authority.js'
 import {readComplete,readPage,pageControls} from '../bounded-read.js'
 import {stockPage,quickPage,intakeComponents,completeTicketSelection} from '../features/pos/resources.js'
-import {localReportPeriod,actorPeriodRows} from '../datetime.js'
 import {hasReadContract,repairFamilyPage,legacyFamilyPage} from '../backend-reads.js'
 
 /* ── POS-only state ── */
@@ -150,7 +148,7 @@ async function load(verifiedConfig) {
     // A search can settle while the entry inventory read is still pending.
     reads.values.quickItems=state.data.quickItems;reads.resources.quickItems=state.resources.quickItems
   }
-  state.data={...reads.values,tickets:[],sales:[],udharAccounts:null,shiftFinancial:null,returns:[],repairComponents:[],employees:[]};state.resources=reads.resources
+  state.data={...reads.values,tickets:[],sales:[],udharAccounts:null,returns:[],repairComponents:[],employees:[]};state.resources=reads.resources
   applyBranding()
   dlog('POS.load', 'DATA READY (queries resolved) -- calling render()')
   render()
@@ -204,32 +202,10 @@ async function openDeferredPOS(type,offset=0) {
       if(result.error||!Array.isArray(result.data))throw Error('Outstanding credits unavailable.')
       state.data.udharAccounts=result.data
     }
-    if(type==='shiftStats')await loadShift(current)
     if(!current())return
     modal.readStatus='ready'
   } catch(error) {if(!current())return;modal.readStatus='unavailable';modal.readError=error.message}
   if(current())render()
-}
-
-async function loadShift(current) {
-  const period=localReportPeriod(),actor=SESSION.authUserId
-  if(!actor)throw Error('Current operator could not be verified.')
-  const scope=table=>sb.from(table).select('*',{count:'exact'}).eq('created_by_auth_user_id',actor)
-    .gte('created_at',period.from).lt('created_at',period.to).order('id')
-  const [sales,tickets,financial,pending,legacySales,legacyTickets]=await Promise.all([
-    readComplete(()=>scope('sales'),{current}),
-    CFG.repair_module_enabled?readComplete(()=>scope('tickets'),{current}):{data:[]},
-    sb.rpc('get_financial_report',{p_from:period.from,p_to:period.to,p_actor_only:true}),
-    CFG.repair_module_enabled?sb.from('tickets').select('id',{count:'exact',head:true}).is('parent_ticket_id',null).or('balance_due.gt.0,is_locked.eq.false,is_locked.is.null'):{count:0},
-    sb.from('sales').select('id',{count:'exact',head:true}).is('created_by_auth_user_id',null).gte('created_at',period.from).lt('created_at',period.to),
-    CFG.repair_module_enabled?sb.from('tickets').select('id',{count:'exact',head:true}).is('created_by_auth_user_id',null).gte('created_at',period.from).lt('created_at',period.to):{count:0},
-  ])
-  if(!current())return
-  if(financial.error||!financial.data||[pending,legacySales,legacyTickets].some(r=>r.error||!Number.isSafeInteger(r.count)))throw Error('Complete shift data unavailable.')
-  state.data.shiftSales=actorPeriodRows(sales.data,period,actor)
-  state.data.shiftTickets=actorPeriodRows(tickets.data,period,actor)
-  state.data.shiftFinancial=financial.data;state.data.shiftPeriod=period
-  state.data.shiftPending=pending.count;state.data.shiftUnmapped=legacySales.count+legacyTickets.count
 }
 
 /* ── Render ── */
@@ -323,7 +299,6 @@ function posView() {
         <p class="muted">Counter · ${escapeHTML(tenant.name)} · <strong>${escapeHTML(SESSION.employee.name)}</strong></p>
       </div>
       <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
-        <button class="secondary-button" data-action="shift-stats">📋 Shift Stats</button>
         ${CFG.repair_module_enabled ? `
           <button class="primary-button" data-modal="repair">+ New Ticket</button>
           <button class="secondary-button" data-action="open-repair-collection">🔧 Repairs</button>` : ''}
@@ -530,46 +505,6 @@ function _addComponentToDraft(name, tag, customText) {
   render()
 }
 
-/* ── Shift stats ── */
-function buildShiftStats() {
-  if(!state.data.shiftFinancial||!state.data.shiftPeriod)return resourceNotice('Shift statistics')
-  const tenant    = currentTenant()
-  const todayStr  = state.data.shiftPeriod.label
-  const empName   = SESSION.employee?.name || ''
-  const shiftSales = state.data.shiftSales
-  const itemsSold  = shiftSales.reduce((s,sale)=>s+(sale.items_sold||[]).reduce((x,i)=>x+(i.qty||1),0),0)
-  const financial  = state.data.shiftFinancial || {}
-  const invoiced   = Number(financial.invoiced || 0)
-  const collected  = Number(financial.paymentsCollected || 0)
-  const refunded   = Number(financial.refunds || 0)
-  const netPayments= Number(financial.netPayments || 0)
-  const cashOnly   = Number((financial.paymentMethods || []).find(x => x.method === 'Cash')?.amount || 0)
-  const discounts  = shiftSales.reduce((s,sale)=>s+Number(sale.discount||0),0)
-  const custCount  = new Set(shiftSales.map(s=>s.customer_name).filter(Boolean)).size
-  const shiftTkts  = state.data.shiftTickets
-  return `
-    <div class="shift-print">${withPrintAttribution(`
-      <center><strong>${escapeHTML(tenant.name)}</strong><br>Shift Summary — ${todayStr}<br>${escapeHTML(empName||'All Staff')}</center>
-      <hr style="border:none;border-top:1px dashed #bbb;margin:8px 0">
-      <div class="stat-row"><span>Products sold</span><span>${itemsSold}</span></div>
-      <div class="stat-row"><span>Invoiced</span><span>${moneyHTML(invoiced)}</span></div>
-      <div class="stat-row"><span>Payments collected</span><span>${moneyHTML(collected)}</span></div>
-      <div class="stat-row"><span>Refunds</span><span>-${moneyHTML(refunded)}</span></div>
-      <div class="stat-row"><span>Net payments</span><span>${moneyHTML(netPayments)}</span></div>
-      <div class="stat-row"><span>Cash collected</span><span>${moneyHTML(cashOnly)}</span></div>
-      <div class="stat-row"><span>Discounts given</span><span>${moneyHTML(discounts)}</span></div>
-      <div class="stat-row"><span>Customers served</span><span>${custCount}</span></div>
-      ${CFG.repair_module_enabled?`
-      <hr style="border:none;border-top:1px dashed #bbb;margin:8px 0">
-      <div class="stat-row"><span>Tickets this shift</span><span>${shiftTkts.length}</span></div>
-      <div class="stat-row"><span>All pending (authorized scope)</span><span>${state.data.shiftPending}</span></div>
-      `:''}
-      ${state.data.shiftUnmapped?`<p class="muted">${state.data.shiftUnmapped} legacy records in this period have no canonical actor mapping and are not assigned by display name.</p>`:''}
-      <hr style="border:none;border-top:1px dashed #bbb;margin:8px 0">
-      <center style="color:#888;font-size:11px">Printed ${new Date().toLocaleString()}</center>
-    `)}</div>`
-}
-
 /* ── Component tag picker (sub-modal) ── */
 /* ── Repair Collection modal — unified dynamic search ── */
 /* ── Ticket payment / collect modal — for adding a top-up payment to existing ticket ── */
@@ -695,7 +630,7 @@ function renderModal() {
     return `<div class="modal-backdrop"><div class="modal modal-xl rs-pos-selector-modal">${panel}<p class="muted" role="status" data-selector-cart-status>Cart: ${posState.cart.reduce((n,item)=>n+item.qty,0)} items</p><div class="modal-actions"><button type="button" class="secondary-button" data-close>Back to POS</button></div></div></div>`
   }
     if(type==='repair-collection'&&state.modal.readStatus==='loading'&&(hasReadContract('repair_families')||posState.collectionPage?.mode==='exact-identifiers'))return `<div class="modal-backdrop"><div class="modal"><h2>Repair Collection</h2><input class="search" data-repair-search value="${escapeHTML(posState.repairSearch)}" placeholder="Search name, phone, device, IMEI, ticket #…">${resourceNotice('Repair collection','loading')}<button class="secondary-button" data-close>Close</button></div></div>`
-  if(state.modal.readStatus&&state.modal.readStatus!=='ready')return `<div class="modal-backdrop"><div class="modal">${resourceNotice('Selected '+(type==='shiftStats'?'shift':type==='repair'?'repair intake':'detail'),state.modal.readStatus==='loading'?'loading':'unavailable')}${state.modal.readError?`<p>${escapeHTML(state.modal.readError)}</p>`:''}<button class="secondary-button" data-action="retry-pos-detail">Retry detail</button><button class="secondary-button" data-close>Close</button></div></div>`
+  if(state.modal.readStatus&&state.modal.readStatus!=='ready')return `<div class="modal-backdrop"><div class="modal">${resourceNotice('Selected '+(type==='repair'?'repair intake':'detail'),state.modal.readStatus==='loading'?'loading':'unavailable')}${state.modal.readError?`<p>${escapeHTML(state.modal.readError)}</p>`:''}<button class="secondary-button" data-action="retry-pos-detail">Retry detail</button><button class="secondary-button" data-close>Close</button></div></div>`
   const required=type==='udharList'?['udharAccounts']:type==='repair-collection'?['tickets']:['repair','create-sub-invoice','edit-components'].includes(type)?['tickets','repairComponents']:[]
   if(!resourceReady(state.resources,...required))return `<div class="modal-backdrop"><div class="modal">${resourceNotice('Required detail')}<button type="button" data-close>Close</button></div></div>`
 
@@ -816,16 +751,6 @@ function renderModal() {
         </div>
       </div>`
   }
-
-  if (type === 'shiftStats') return `<div class="modal-backdrop">
-    <div class="modal rs-receipt-preview-dialog">
-      <h2>Shift Stats</h2>
-      <div class="rs-receipt-preview-body"><div class="shift-print-wrap">${buildShiftStats()}</div></div>
-      <div class="modal-actions">
-        <button class="secondary-button" data-close>Close</button>
-        <button class="primary-button" data-action="print-shift">Print / Save PDF</button>
-      </div>
-    </div></div>`
 
   if (type === 'receipt') return `<div class="modal-backdrop">
     <div class="modal rs-receipt-preview-dialog">
@@ -1532,9 +1457,6 @@ function attachEvents() {
       await viewAwait(eventCurrent,()=>(runInstallPrompt()),()=>state.modal); render(); return
     }
 
-    /* ── Shift stats ── */
-    if (el.dataset.action === 'shift-stats')  { await openDeferredPOS('shiftStats');return }
-    if (el.dataset.action === 'print-shift')  { if(state.modal?.readStatus!=='ready')return; const { printThermal } = await viewAwait(eventCurrent,()=>(import('../print/print.js')),()=>state.modal); printThermal(buildShiftStats()); return }
     if (el.dataset.action === 'print-receipt') {
       if (state.modal?.sale) {
         const { buildReceiptSlip, printThermal } = await viewAwait(eventCurrent,()=>(import('../print/print.js')),()=>state.modal)

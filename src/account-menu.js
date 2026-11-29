@@ -3,6 +3,7 @@
 import { escapeHTML } from './html.js'
 import { state, CFG } from './shared.js'
 import { profileIcon } from './profile-icon.js'
+import { registerShiftsAvailable } from './shift/shift-api.js'
 import { onPrivateReset } from './ui-authority.js'
 
 let openKey = null   // which menu is open: 'account' | 'modules' | null
@@ -45,7 +46,7 @@ export function accountMenuHTML({ session, shop = '', leave = false, clockOut = 
     ownerLike
       ? navItem('/admin/settings?tab=security', ICON.user, 'My Account')
       : '',
-    ownerLike && !support ? navItem('/admin/shifts', ICON.stats, 'Shift Stats') : '',
+    ownerLike && !support && registerShiftsAvailable() ? navItem('/admin/shifts', ICON.stats, 'Shift Stats') : '',
     !ownerLike && !support ? item('change-password', ICON.key, 'Change Password') : '',
     ems && leave ? item('open-leave-request', ICON.calendar, 'Request Leave') : '',
     state.installPrompt ? item('install', ICON.download, 'Install App') : '',

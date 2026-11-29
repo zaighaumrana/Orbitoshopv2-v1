@@ -1,32 +1,60 @@
 // Register shift flow for POS operators (Owner and Cashier).
 //   • Opening: the first financial action on the POS asks whether to start register operations.
 //   • Closing: logging out asks whether the shop is closing; Yes shows the day's figures and a cash count.
-// STAGE 1: dialogs and rules are real; data comes from ./shift-store.js (browser-local preview).
+// STAGE 4: wired to the real server-side RPCs in ./shift-api.js. Entirely invisible when the
+// connected backend doesn't have the register-shifts migration yet (registerShiftsAvailable()).
 import { money, showToast, showBlockingError, verifyStepUpPin } from '../shared.js'
 import { escapeHTML as esc } from '../html.js'
 import { ownDialog } from '../ui-dialog.js'
-import { onPrivateReset } from '../ui-authority.js'
-import * as store from './shift-store.js'
+import { authorityIdentity, onPrivateReset } from '../ui-authority.js'
+import * as api from './shift-api.js'
 import { statsHTML, slipHTML, fmtDateTime, fmtDuration } from './shift-report.js'
 
 let session = null
 let active = null
 let replaying = false
 
+/* ── In-memory cache of "does this operator have an open shift right now".
+ * undefined = never checked / last check failed (retry on next gate hit)
+ * null      = confirmed closed
+ * {...}     = confirmed open, this is the shift
+ * Never persisted; cleared on logout. Keeps the common case (register already open,
+ * or confirmed closed) a synchronous decision, matching how every other financial
+ * gate in this app reads already-loaded state rather than awaiting on every click. */
+let cache = undefined
+let warming = null
+
 /** The open dialog, or null. Self-heals if something else removed it from the page. */
 const live = () => (active && active.backdrop.isConnected ? active : (active = null))
 
 /** Called by main.js whenever the signed-in session is established. */
-export function setShiftSession(next) { session = next }
-onPrivateReset(() => { session = null; closeDialog() })
+export function setShiftSession(next) {
+  session = next
+  cache = undefined
+  if (operator()) warm()   // fire-and-forget: likely resolved before the operator's first click
+}
+onPrivateReset(() => { session = null; cache = undefined; warming = null; closeDialog() })
 
 /** Only the Owner and Cashiers run the register; Support sessions never do. */
 function operator() {
-  if (!session || session.isSupportAdmin) return null
+  if (!session || session.isSupportAdmin || !api.registerShiftsAvailable()) return null
   const role = session.employee?.role
   if (role !== 'Business Owner' && role !== 'Cashier') return null
   const id = session.authUserId
   return id ? { id: String(id), name: session.employee?.name || '', role } : null
+}
+
+/** Refreshes the cache from the server. Safe to call repeatedly; concurrent calls share one request. */
+function warm() {
+  if (warming) return warming
+  const authority = authorityIdentity()
+  warming = api.getMyOpenRegisterShift().then(result => {
+    warming = null
+    if (authority !== authorityIdentity()) return   // session changed while this was in flight
+    if (result.ok) cache = result.shift || null
+    // on failure, cache stays whatever it was (undefined stays undefined) so the next gate hit retries
+  })
+  return warming
 }
 
 /* ── Financial controls that stay locked until the register is open ── */
@@ -56,18 +84,36 @@ document.addEventListener('click', event => {
 
   const logout = target.closest('[data-action="logout"]')
   if (logout) {
-    const shift = store.getOpenShift(op.id)
-    if (!shift) return
+    if (cache === undefined) {
+      // Unknown yet (rare: right after login, before the warm-up resolved). Intercept,
+      // resolve for real, then either let the logout through or ask the close question.
+      // If the check itself failed (offline/server error), block rather than fail open.
+      event.preventDefault(); event.stopPropagation()
+      warm().then(() => {
+        if (cache === undefined) { showToast("Can't confirm the register status right now. Check your connection and try again.", 'error'); return }
+        if (cache) openDialog('close-ask', { kind: 'close', op, shift: cache, trigger: logout }); else replay(logout)
+      })
+      return
+    }
+    if (!cache) return
     // stopPropagation (not immediate) lets the account menu still close itself.
     event.preventDefault(); event.stopPropagation()
-    setTimeout(() => openDialog('close-ask', { kind: 'close', op, shift, trigger: logout }), 0)
+    setTimeout(() => openDialog('close-ask', { kind: 'close', op, shift: cache, trigger: logout }), 0)
     return
   }
 
   if (!window.location.pathname.startsWith('/pos')) return
   const trigger = target.closest(FINANCIAL)
   if (!trigger || !trigger.closest('.app-shell')) return
-  if (store.getOpenShift(op.id)) return
+  if (cache === undefined) {
+    event.preventDefault(); event.stopPropagation()
+    warm().then(() => {
+      if (cache === undefined) { showToast("Can't confirm the register status right now. Check your connection and try again.", 'error'); return }
+      if (cache) replay(trigger); else openDialog('start-ask', { kind: 'start', op, trigger })
+    })
+    return
+  }
+  if (cache) return
   event.preventDefault(); event.stopPropagation()
   setTimeout(() => openDialog('start-ask', { kind: 'start', op, trigger }), 0)
 }, true)
@@ -180,10 +226,10 @@ function stepHTML(dlg) {
         <button type="button" class="secondary-button" data-sf="close-no">No, I'll Be Back</button>
         <button type="button" class="primary-button" data-sf="close-yes">Yes, I'm Done for Today</button>
       </div>`
+    case 'close-loading': return `${X}<h2>Close the register</h2><p class="rs-shift-lede">Getting today's figures…</p>`
     case 'close-summary': return `${X}
       <h2>Close the register</h2>
       <p class="muted rs-shift-hint">${esc(ctx.op.name)} · open since ${esc(fmtDateTime(ctx.shift.startedAt))} (${esc(fmtDuration(ctx.shift.startedAt))})</p>
-      <p class="muted rs-shift-hint">Preview figures: the totals below are placeholders until the server version is connected. The cash maths is real.</p>
       <div class="rs-shift-scroll">${statsHTML(ctx.summary)}</div>
       <form data-sf-form="count" class="rs-shift-count">
         <label class="field"><span>Cash counted in the register</span>
@@ -209,7 +255,7 @@ function stepHTML(dlg) {
       </form>`
     case 'close-pin': return `${X}
       <h2>Approval needed</h2>
-      <p class="rs-shift-lede">Closing with a shortage needs the owner's approval. Ask the owner to enter the override PIN.</p>
+      <p class="rs-shift-lede">${esc(ctx.pinMessage || "Closing with a shortage needs the owner's approval. Ask the owner to enter the override PIN.")}</p>
       <form data-sf-form="pin" class="rs-shift-form">
         <label class="field"><span>Override PIN</span>
           <input name="pin" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="4" autocomplete="off" required autofocus></label>
@@ -221,7 +267,6 @@ function stepHTML(dlg) {
       </form>`
     case 'close-receipt': return `${X}
       <h2>Register closed</h2>
-      <p class="muted rs-shift-hint">Preview figures: placeholder totals until the server version is connected.</p>
       <div class="rs-shift-scroll"><div class="rs-shift-slip">${slipHTML(ctx.closed)}</div></div>
       <div class="modal-actions">
         <button type="button" class="secondary-button" data-sf="receipt-done">Close</button>
@@ -249,7 +294,6 @@ function dismiss(dlg) {
 }
 
 function onAction(dlg, action) {
-  const { ctx } = dlg
   switch (action) {
     case 'start-no':
       closeDialog()
@@ -260,10 +304,7 @@ function onAction(dlg, action) {
     case 'start-cashyes': return go(dlg, 'start-amount')
     case 'start-back': return go(dlg, 'start-cash')
     case 'close-no': return finishLogout(dlg)                  // a break: log out, register stays open
-    case 'close-yes':
-      ctx.summary = store.previewSummary(ctx.shift)
-      ctx.expected = ctx.summary.expectedCash
-      return go(dlg, 'close-summary')
+    case 'close-yes': return loadSummary(dlg)
     case 'close-abort': return closeDialog()
     case 'short-back': return go(dlg, 'close-summary')
     case 'pin-back': return go(dlg, 'close-short')
@@ -283,51 +324,104 @@ function onSubmit(dlg, name, form) {
     const counted = parseMoney(form.get('counted'))
     if (counted == null) return showError(dlg, 'Enter the cash you counted, as a number.')
     ctx.counted = counted
-    const short = counted + store.SHIFT_TOLERANCE < ctx.expected
-    if (short && ctx.op.role === 'Cashier') return go(dlg, 'close-short')   // needs a reason and approval
+    const short = counted + api.SHIFT_TOLERANCE < ctx.expected
+    if (short && ctx.op.role === 'Cashier') { ctx.reason = ctx.reason || ''; return go(dlg, 'close-short') }
     ctx.reason = ''
-    return finalizeClose(dlg, short ? { approvedBy: 'owner (own adjustment)' } : {})
+    return submitClose(dlg)
   }
   if (name === 'short') {
     const reason = String(form.get('reason') || '').trim()
     if (reason.length < 3) return showError(dlg, 'Please write a short reason.')
     ctx.reason = reason
+    ctx.pinMessage = null
     return go(dlg, 'close-pin')
   }
   if (name === 'pin') return submitPin(dlg, String(form.get('pin') || '').trim())
 }
 
-function openRegister(dlg, amount) {
-  const { op, trigger } = dlg.ctx
-  store.startShift({ operatorId: op.id, operatorName: op.name, role: op.role, openingCash: amount })
+async function openRegister(dlg, amount) {
+  const { trigger } = dlg.ctx
+  dlg.ctx.requestId ||= crypto.randomUUID()
+  setBusy(dlg, true)
+  const result = await api.openRegisterShift(dlg.ctx.requestId, amount)
+  if (active !== dlg) return   // dialog closed/replaced meanwhile (including logout, which nukes it)
+  setBusy(dlg, false)
+  if (!result.ok) return showError(dlg, result.error || 'Could not open the register. Try again.')
+  cache = result.shift
   closeDialog()
-  showToast(amount > 0 ? `Register open with ${money(amount)} cash.` : 'Register open.', 'success')
+  if (result.alreadyOpen && !result.idempotentReplay) {
+    showToast(`Register already open since ${fmtDateTime(result.shift.startedAt)} (started on another device or earlier).`, 'info')
+  } else {
+    showToast(amount > 0 ? `Register open with ${money(amount)} cash.` : 'Register open.', 'success')
+  }
   setTimeout(() => replay(trigger), 0)       // carry on with what the operator was doing
+}
+
+async function loadSummary(dlg) {
+  const { ctx } = dlg
+  go(dlg, 'close-loading')
+  const result = await api.getRegisterShiftSummary(ctx.shift.id)
+  if (active !== dlg) return
+  if (!result.ok) {
+    closeDialog()
+    showBlockingError(result.error || "Could not load today's figures. Try again.")
+    return
+  }
+  ctx.summary = result.summary
+  ctx.expected = result.summary.expectedCash
+  go(dlg, 'close-summary')
+}
+
+async function submitClose(dlg) {
+  const { ctx } = dlg
+  ctx.requestId ||= crypto.randomUUID()
+  setBusy(dlg, true)
+  const result = await api.closeRegisterShift(ctx.requestId, ctx.shift.id, ctx.counted, ctx.reason)
+  if (active !== dlg) return
+  setBusy(dlg, false)
+  if (!result.ok) {
+    if (/fresh PIN approval/i.test(result.error || '')) {
+      ctx.pinMessage = 'That approval has expired. Ask the owner to enter the override PIN again.'
+      return go(dlg, 'close-pin')
+    }
+    if (/already closed/i.test(result.error || '')) {
+      cache = null
+      closeDialog()
+      showBlockingError('This register was already closed.')
+      return
+    }
+    return showError(dlg, result.error || 'Could not close the register. Try again.')
+  }
+  finishClose(dlg, result.shift)
 }
 
 async function submitPin(dlg, pin) {
   if (!/^\d{4}$/.test(pin)) return showError(dlg, 'Enter the 4-digit PIN.')
+  const { ctx } = dlg
   setBusy(dlg, true)
-  // Stage 1 verifies against the shop's existing override PIN using the existing 'admin' purpose.
-  // Stage 3 adds a dedicated 'shift-close' purpose to the database and this call switches to it.
-  const result = await verifyStepUpPin(pin, 'admin')
+  const result = await verifyStepUpPin(pin, 'shift-close')
   if (active !== dlg) return
-  setBusy(dlg, false)
   if (!result.ok) {
+    setBusy(dlg, false)
     return showError(dlg, result.kind === 'incorrect' ? 'Incorrect PIN.' : (result.error || 'PIN check is unavailable. Try again.'))
   }
-  finalizeClose(dlg, { approvedBy: 'override PIN' })
+  // PIN verified; the close call itself claims this approval by its own request id.
+  const closeResult = await api.closeRegisterShift(ctx.requestId ||= crypto.randomUUID(), ctx.shift.id, ctx.counted, ctx.reason)
+  if (active !== dlg) return
+  setBusy(dlg, false)
+  if (!closeResult.ok) {
+    if (/fresh PIN approval/i.test(closeResult.error || '')) {
+      ctx.pinMessage = 'That approval was not accepted in time. Please enter the PIN again.'
+      return go(dlg, 'close-pin')
+    }
+    return showError(dlg, closeResult.error || 'Could not close the register. Try again.')
+  }
+  finishClose(dlg, closeResult.shift)
 }
 
-function finalizeClose(dlg, { approvedBy = null } = {}) {
-  const { ctx } = dlg
-  const closed = store.closeShift(ctx.shift.id, { countedCash: ctx.counted, note: ctx.reason || '', approvedBy })
-  if (!closed) {
-    closeDialog()
-    showBlockingError('This register was already closed.')
-    return
-  }
-  ctx.closed = closed
+function finishClose(dlg, closedShift) {
+  cache = null
+  dlg.ctx.closed = closedShift
   go(dlg, 'close-receipt')
 }
 
@@ -349,7 +443,7 @@ function updateDifference(dlg, value) {
   const counted = parseMoney(value)
   if (counted == null) { line.textContent = `Expected in the register: ${money(expected)}`; line.dataset.state = ''; return }
   const diff = Math.round((counted - expected) * 100) / 100
-  if (Math.abs(diff) < store.SHIFT_TOLERANCE) { line.textContent = 'Matches the system figure.'; line.dataset.state = 'ok'; return }
+  if (Math.abs(diff) < api.SHIFT_TOLERANCE) { line.textContent = 'Matches the system figure.'; line.dataset.state = 'ok'; return }
   if (diff < 0) {
     line.textContent = `Short by ${money(-diff)}. ` + (op.role === 'Cashier' ? 'A reason and the owner’s approval will be needed.' : 'This will be recorded as your own adjustment.')
     line.dataset.state = 'short'

@@ -9,6 +9,8 @@ import {settleRead,readStates,resourceReady,resourceNotice} from '../read-state.
 import { createSupportClient } from '../platform/support.js'
 import { supportPage } from './pages/support.js'
 import { shiftsPage, shiftsAction } from './pages/shifts.js'
+import { registerShiftsAvailable } from '../shift/shift-api.js'
+import * as shiftApi from '../shift/shift-api.js'
 import {readAdminView,saveAdminView,safeAdminState} from './navigation-state.js'
 import { settingsUpdates } from '../settings-data.js'
 import { managedFeatures } from '../onboarding-state.js'
@@ -175,6 +177,7 @@ async function load(verifiedConfig) {
     quickItems: mod === 'catalog'&&adminState.catalogTab==='quickitems',
     repairComponents: CFG.repair_module_enabled && mod === 'catalog' && adminState.catalogTab==='components' && adminState.componentTab!=='brands',
     deviceBrands: CFG.repair_module_enabled && mod==='catalog' && adminState.catalogTab==='components' && adminState.componentTab==='brands',
+    shifts: mod === 'shifts' && registerShiftsAvailable(),
   }
   const skip = { data: [] }
   const todayStart = new Date(); todayStart.setHours(0, 0, 0, 0)
@@ -185,7 +188,7 @@ async function load(verifiedConfig) {
     sb.from('employees').select('id',{count:'exact',head:true}),
     sb.from('employees').select('id',{count:'exact',head:true}).eq('status','Active'),
   ].map(settleRead)):null
-  const [tickets, sales, employees, udharAccounts, financial, financialToday, returns_, inv, quickItems, repairComponents, deviceBrands, archive] = await Promise.all([
+  const [tickets, sales, employees, udharAccounts, financial, financialToday, returns_, inv, quickItems, repairComponents, deviceBrands, archive, shifts] = await Promise.all([
     needs.tickets ? pagedFamilies?repairFamilyPage({search:adminState.filter,current}):legacyFamilyPage({search:adminState.filter,current}) : skip,
     needs.sales ? mod==='receipts'?verifiedLegacyMembers('sales',current):readPreview(()=>sb.from('sales').select(mod==='dashboard'?'id,invoice_number,customer_name,payment_method,total_bill,created_at':'id,invoice_number,customer_name,payment_method,total_bill,created_at,items_sold').order('created_at',{ascending:false}).order('id',{ascending:false}),mod==='dashboard'?8:15,current) : skip,
     needs.employees ? adminPage(mod,mod==='inventory'?adminState.inventoryStatus:adminState.componentTab==='brands'&&adminState.catalogTab==='components'?'brands':adminState.catalogTab,adminState.filter,0,current) : skip,
@@ -202,9 +205,10 @@ async function load(verifiedConfig) {
     needs.repairComponents ? adminPage(mod,mod==='inventory'?adminState.inventoryStatus:adminState.componentTab==='brands'&&adminState.catalogTab==='components'?'brands':adminState.catalogTab,adminState.filter,0,current) : skip,
     needs.deviceBrands ? adminPage(mod,'brands',adminState.filter,0,current):skip,
     needs.archive?receiptArchivePage(adminState,{current}):skip,
+    needs.shifts ? sb.rpc('list_register_shifts', { p_operator: null, p_limit: 100, p_before_started_at: null, p_before_id: null }) : { data: {} },
   ].map(settleRead))
   if (!current()) return
-  const reads=readStates({tickets,sales,employees,udharAccounts,financial,financialToday,returns:returns_,inventory:inv,quickItems,repairComponents,deviceBrands,archive},['financial','financialToday'])
+  const reads=readStates({tickets,sales,employees,udharAccounts,financial,financialToday,returns:returns_,inventory:inv,quickItems,repairComponents,deviceBrands,archive,shifts},['financial','financialToday','shifts'])
   const legacyErrors=[tickets,sales].filter(r=>r.error)
   if(mod==='receipts'&&!pagedReceipts&&legacyErrors.length&&legacyErrors.every(r=>r.error.code==='HISTORY_REQUIRES_LOOKUP')){
     adminState._receiptLookupOnly=true
@@ -376,7 +380,7 @@ function render() {
 function pageContent() {
   const failed=Object.entries(state.resources||{}).filter(([,r])=>r.status!=='ready'&&r.status!=='disabled')
   if(failed.length)return adminShell(resourceNotice('Current '+adminState.adminModule+' data',failed.some(([,r])=>r.status==='loading')?'loading':'unavailable'))
-  if (adminState.adminModule === 'shifts') return adminShell(shiftsPage(SESSION.employee?.role))
+  if (adminState.adminModule === 'shifts') return adminShell(shiftsPage(SESSION.employee?.role, state.data.shifts))
   if (adminState.adminModule === 'customer-support') return adminShell(supportPage(customerSupport.view,SESSION.employee?.role==='Business Owner'))
   if (adminState.adminModule === 'billing-usage') return adminShell(billingUsagePage(billingResult, resupplyBusy, Date.now(), paperObservation))
   const pages = { dashboard, repairs, inventory, catalog, reports, employees, receipts, settings }
@@ -546,6 +550,10 @@ function employees() {
                     data-action="remove-employee"
                     data-emp-id="${e.id}" data-emp-name="${escapeHTML(e.name)}"
                     data-emp-can-delete="false">Deactivate</button>` : ''}
+                ${e.role === 'Cashier' && registerShiftsAvailable() ? `
+                  <button class="secondary-button" style="font-size:12px"
+                    data-action="force-close-employee-shift"
+                    data-emp-name="${escapeHTML(e.name)}">Force close register</button>` : ''}
               </td>
             </tr>`).join('')}
           </tbody>
@@ -1238,6 +1246,26 @@ function attachEvents() {
       render(); return
     }
 
+    if (el.dataset.action === 'force-close-employee-shift') {
+      const name = el.dataset.empName || 'this operator'
+      const open = await viewAwait(eventCurrent,()=>(shiftApi.listRegisterShifts(null,100)),()=>state.modal)
+      if (!open.ok) { showToast("Couldn't check the register. Try again.", 'error'); return }
+      const shift = open.items.find(s => s.operatorName === name && !s.endedAt)
+      if (!shift) { showToast(`No open register found for ${name}.`, 'info'); return }
+      const confirmation = await viewAwait(eventCurrent,()=>(confirmAction({
+        title: 'Force close this register?',
+        message: `${name}'s register has been open since ${new Date(shift.startedAt).toLocaleString()}.\n\nIt will be closed without a cash count, so no difference can be worked out. Use this only for a register that was left open by mistake.`,
+        confirmLabel: 'Force close',
+        tone: 'danger',
+        action: async () => {
+          const closed = await shiftApi.forceCloseRegisterShift(crypto.randomUUID(), shift.id, '')
+          if (!closed.ok) throw new Error(closed.error || 'Could not close the register.')
+          return closed.shift
+        },
+      })),()=>state.modal)
+      if (confirmation?.confirmed) showToast('Register closed by management.', 'success')
+      return
+    }
     if (el.dataset.action === 'remove-employee') {
       const name      = el.dataset.empName || 'this employee'
       const empId     = el.dataset.empId

@@ -58,12 +58,3 @@ test('salary builder keeps amounts and automatically adds the same footer',()=>{
  const before=build(original('src/features/admin/ems/index.js')),after=build(readFileSync('src/features/admin/ems/index.js','utf8')),args=[{month:10,year:2026,salary_type:'Monthly',rate:1000,net_salary:900,generated_at:'2026-10-28'},'Employee','Merchant'];
  assert.equal(after(...args),withPrintAttribution(before(...args)));assert.equal(withPrintAttribution(after(...args)),after(...args));
 });
-test('shift preview/print automatically share one footer without changing financial fields',()=>{
- const extract=source=>source.slice(source.indexOf('function buildShiftStats()'),source.indexOf('\n/*',source.indexOf('function buildShiftStats()')));
- const state={data:{shiftFinancial:{invoiced:225,paymentsCollected:50,refunds:0,netPayments:50,paymentMethods:[{method:'Cash',amount:50}]},shiftPeriod:{label:'Synthetic shift'},shiftSales:[],shiftTickets:[],shiftPending:0}};
- const PrintedDate=class extends Date{constructor(...args){super(...(args.length?args:['2026-10-29T10:00:00Z']));}};
- const build=source=>new Function('state','CFG','SESSION','currentTenant','moneyHTML','escapeHTML','resourceNotice','withPrintAttribution','Date',extract(source)+';return buildShiftStats;')(state,{repair_module_enabled:true},{employee:{name:'Employee'}},()=>({name:'Merchant'}),x=>'PKR '+Number(x).toFixed(2),escapeHTML,()=>'',withPrintAttribution,PrintedDate);
- const before=build(original('src/pos/pos.js'))(),after=build(readFileSync('src/pos/pos.js','utf8'))();
- assert.equal(after,before.replace(/<\/div>$/,withPrintAttribution('')+'</div>'));
- assert.equal(withPrintAttribution(after),after);
-});
